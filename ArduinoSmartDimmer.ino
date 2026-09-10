@@ -1,140 +1,89 @@
 /*
-  ArduinoSmartDimmer
-  -------------------
+  ArduinoSmartDimmer - native HomeKit control
+  ---------------------------------------------
   ESP32 + Jaycar/Duinotech XC4488 (24V 5A IRF520N MOSFET driver module)
-  PWM-dims a 12V LED strip. Brightness is set over Serial.
+  Exposes the 12V LED strip as a HomeKit dimmable light bulb using the
+  HomeSpan library. The ESP32 IS the HomeKit accessory - no Homebridge,
+  hub, or bridge is needed; it joins your home Wi-Fi and the Home app
+  talks to it directly.
 
-  WIRING
-    XC4488 3-pin input header:
-      SIG -> ESP32 GPIO (PWM_PIN below)
-      VCC -> ESP32 5V pin        (powers the module's own gate-drive circuit)
-      GND -> ESP32 GND           (also common with the 12V supply GND below)
+  LIBRARY REQUIRED
+    Arduino IDE > Tools > Manage Libraries... > search "HomeSpan" >
+    install (by Gregg E. Berman). Requires the ESP32 Arduino board
+    package (2.x or 3.x both work) - already what this project targets.
 
-    XC4488 screw terminals:
-      VIN, GND (power-in block) -> 12V supply +, 12V supply -
-      V+,  V-  (load-out block) -> LED strip +12V, LED strip GND
+  WIRING - unchanged from the serial-control version:
+    XC4488 SIG                  -> ESP32 GPIO (PWM_PIN below)
+    XC4488 VCC                  -> ESP32 5V
+    XC4488 GND                  -> ESP32 GND (common with the 12V supply GND too)
+    XC4488 VIN, GND (power-in)  -> 12V supply +, -
+    XC4488 V+,  V-  (load-out)  -> LED strip +12V, GND
 
-    All three grounds (ESP32, 12V supply, module) must be tied together
-    even though the ESP32 and the LED strip are on separate power rails.
+  ONE-TIME SETUP AFTER FLASHING
+    1. Open the Serial Monitor at 115200 baud, line ending "Newline".
+    2. Type W and press Enter, then follow the prompts to join your
+       home Wi-Fi. SSID/password are stored on the ESP32 itself (in
+       flash), not in this file - nothing to hardcode or accidentally
+       commit to git.
+    3. Note the 8-digit pairing code HomeSpan prints on boot (set
+       below in PAIRING_CODE; default here is 466-37-726 written
+       without dashes).
+    4. In the Home app: tap + > Add Accessory > More options... >
+       the device should appear as "LED Dimmer" - tap it and enter
+       the pairing code. It must be on the same Wi-Fi network as your
+       HomeKit hub/iPhone; a guest network with client isolation won't
+       work.
 
-  SERIAL COMMANDS (open the Serial Monitor at 115200 baud, newline ending)
-    0-100    set brightness in percent, e.g. "75" + Enter
-    on       full brightness
-    off      lights off
-    invert   flips output polarity - use this if turning the level UP
-             makes the strip get DIMMER (see note below)
-    help     show this list again
-
-  NOTE ON POLARITY
-    Some IRF520 driver boards (including clones of this design) drive the
-    gate through a small transistor stage fed from VCC, which can make the
-    output active-low (SIG low = MOSFET on). The datasheet doesn't say
-    which way this particular board behaves, so this sketch defaults to
-    normal (active-high) and gives you an "invert" command to flip it at
-    runtime without touching any wiring - just try it and see which way
-    is correct for your board, then leave INVERT_OUTPUT set that way below
-    so it's correct after a reset.
+  POLARITY NOTE
+    If turning the brightness UP in the Home app makes the strip get
+    DIMMER instead, the module is wired active-low on your board.
+    Flip INVERT_OUTPUT to true below and re-upload - no rewiring needed.
 */
 
-#include <Arduino.h>
+#include "HomeSpan.h"
 
-// ---------------- user-configurable settings ----------------
-const int PWM_PIN       = 4;      // ESP32 GPIO wired to XC4488 SIG
-const int PWM_FREQ_HZ   = 5000;   // 5 kHz: above the audible range, avoids MOSFET whine
-const int PWM_RES_BITS  = 10;     // 10-bit duty cycle: 0-1023
-bool INVERT_OUTPUT       = false;  // toggle with the "invert" serial command; set the
-                                   // result here once you know which way is correct
-const long SERIAL_BAUD  = 115200;
-// --------------------------------------------------------------
+const int   PWM_PIN       = 4;          // ESP32 GPIO wired to XC4488 SIG
+const int   PWM_FREQ_HZ   = 5000;       // 5 kHz: above audible range, avoids MOSFET whine
+const bool  INVERT_OUTPUT = false;      // see "POLARITY NOTE" above
+const char *PAIRING_CODE  = "46637726"; // 8 digits, no dashes - shown on Serial at boot too
 
-// Compatibility shim: Arduino-ESP32 core 3.x replaced ledcSetup/ledcAttachPin
-// with a simpler ledcAttach/ledcWrite(pin, ...) API. This works either way.
-#if defined(ESP_ARDUINO_VERSION) && defined(ESP_ARDUINO_VERSION_VAL) && \
-    ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
-  #define USE_NEW_LEDC_API 1
-#else
-  #define USE_NEW_LEDC_API 0
-  const int PWM_CHANNEL = 0;
-#endif
+struct DEV_DimmableLED : Service::LightBulb {
 
-int brightnessPercent = 0; // last commanded value, 0-100
+  LedPin *ledPin;                 // HomeSpan's PWM helper - handles the ESP32 LEDC
+                                   // peripheral (and the invert option) internally
+  SpanCharacteristic *power;      // On/off
+  SpanCharacteristic *level;      // Brightness, 1-100%
 
-void pwmBegin() {
-#if USE_NEW_LEDC_API
-  ledcAttach(PWM_PIN, PWM_FREQ_HZ, PWM_RES_BITS);
-#else
-  ledcSetup(PWM_CHANNEL, PWM_FREQ_HZ, PWM_RES_BITS);
-  ledcAttachPin(PWM_PIN, PWM_CHANNEL);
-#endif
-}
+  DEV_DimmableLED(int pin) : Service::LightBulb() {
+    power = new Characteristic::On();
 
-void pwmWrite(uint32_t duty) {
-#if USE_NEW_LEDC_API
-  ledcWrite(PWM_PIN, duty);
-#else
-  ledcWrite(PWM_CHANNEL, duty);
-#endif
-}
+    level = new Characteristic::Brightness(50);   // starting value shown in Home app
+    level->setRange(1, 100, 1);                   // 1-100%, in 1% steps
 
-void applyBrightness(int percent) {
-  percent = constrain(percent, 0, 100);
-  brightnessPercent = percent;
+    ledPin = new LedPin(pin, 0, PWM_FREQ_HZ, INVERT_OUTPUT); // start at 0% (off)
+  }
 
-  const uint32_t maxDuty = (1u << PWM_RES_BITS) - 1;
-  uint32_t duty = (uint32_t)((uint64_t)percent * maxDuty / 100);
-  if (INVERT_OUTPUT) duty = maxDuty - duty;
-
-  pwmWrite(duty);
-  Serial.printf("Brightness set to %d%%\n", brightnessPercent);
-}
-
-void printHelp() {
-  Serial.println(F("Commands: 0-100 (percent), on, off, invert, help"));
-}
+  boolean update() override {
+    // HomeKit tracks on/off and brightness separately, so it can turn the
+    // light off while remembering the brightness to return to. Multiplying
+    // the two gives 0% whenever it's off, and the stored level when it's on.
+    ledPin->set(power->getNewVal() * level->getNewVal());
+    return true;
+  }
+};
 
 void setup() {
-  Serial.begin(SERIAL_BAUD);
-  delay(200);
-  pwmBegin();
-  applyBrightness(0);
-  Serial.println(F("ArduinoSmartDimmer ready."));
-  printHelp();
+  Serial.begin(115200);
+
+  homeSpan.setPairingCode(PAIRING_CODE);
+  homeSpan.begin(Category::Lighting, "LED Dimmer", "led-dimmer");
+
+  new SpanAccessory();
+    new Service::AccessoryInformation();
+      new Characteristic::Identify();
+    new DEV_DimmableLED(PWM_PIN);
 }
 
 void loop() {
-  static String line;
-
-  while (Serial.available()) {
-    char c = (char)Serial.read();
-    if (c == '\n' || c == '\r') {
-      line.trim();
-      if (line.length() > 0) {
-        if (line.equalsIgnoreCase("on")) {
-          applyBrightness(100);
-        } else if (line.equalsIgnoreCase("off")) {
-          applyBrightness(0);
-        } else if (line.equalsIgnoreCase("invert")) {
-          INVERT_OUTPUT = !INVERT_OUTPUT;
-          Serial.printf("INVERT_OUTPUT = %s\n", INVERT_OUTPUT ? "true" : "false");
-          applyBrightness(brightnessPercent); // re-apply at the new polarity
-        } else if (line.equalsIgnoreCase("help")) {
-          printHelp();
-        } else {
-          bool numeric = line.length() > 0;
-          for (unsigned int i = 0; i < line.length(); i++) {
-            if (!isDigit(line[i])) { numeric = false; break; }
-          }
-          if (numeric) {
-            applyBrightness(line.toInt());
-          } else {
-            Serial.println(F("Unrecognized command."));
-            printHelp();
-          }
-        }
-      }
-      line = "";
-    } else {
-      line += c;
-    }
-  }
+  homeSpan.poll();
 }
