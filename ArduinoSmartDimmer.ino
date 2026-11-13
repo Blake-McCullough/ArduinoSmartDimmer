@@ -41,6 +41,7 @@
 */
 
 #include "HomeSpan.h"
+#include <WiFi.h>
 
 const int   PWM_PIN       = 4;          // ESP32 GPIO wired to XC4488 SIG
 const int   PWM_FREQ_HZ   = 5000;       // 5 kHz: above audible range, avoids MOSFET whine
@@ -86,4 +87,19 @@ void setup() {
 
 void loop() {
   homeSpan.poll();
+
+  // Disable ESP32 Wi-Fi power saving ("modem sleep") whenever we (re)connect.
+  // With it on (the ESP32 default), the radio dozes between router beacons and
+  // drops mDNS/Bonjour queries and HomeKit hub keep-alives, so the Home app
+  // intermittently shows "Not responding" even though the device is on the
+  // network. Checked every loop so it's re-applied after any reconnect.
+  static bool wasConnected = false;
+  bool connected = (WiFi.status() == WL_CONNECTED);
+  if (connected && !wasConnected) {
+    WiFi.setSleep(false);
+    Serial.printf("Wi-Fi connected (RSSI %d dBm) - power save disabled\n", WiFi.RSSI());
+  } else if (!connected && wasConnected) {
+    Serial.println("Wi-Fi lost - HomeSpan will reconnect automatically");
+  }
+  wasConnected = connected;
 }
