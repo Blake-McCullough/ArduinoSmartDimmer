@@ -453,10 +453,17 @@ void setup() {
   Matter.setVendorName("ArduinoSmartDimmer");
   Matter.setProductName(DEVICE_NAME);
   Matter.setDeviceName(DEVICE_NAME);
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 13)
+  // Firmware version shown in Matter apps - only available in board package 3.3.13+.
   Matter.setSoftwareVersion(FW_VERSION_NUM);
   Matter.setSoftwareVersionString(FW_VERSION);
+#endif
   Matter.begin();
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 13)
   matterStarted = Matter.isStackStarted();
+#else
+  matterStarted = true;  // 3.3.12 has no public "did it start" check
+#endif
   if (!matterStarted) {
     Serial.println("ERROR: Matter failed to start. Check Tools > Partition Scheme (see top of sketch).");
   } else {
