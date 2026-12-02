@@ -98,7 +98,9 @@ WebServer   web(80);
 String wifiSsid, wifiPass, otaPass;
 bool   otaAvailable   = false;   // flash has a second app slot AND a password is set
 bool   matterStarted  = false;
-bool   wasCommissioned = false;
+bool   wasCommissioned = false;   // true only after pairing fully completed
+volatile bool pairingDone     = false;  // set from Matter's event task,
+volatile bool pairingTimedOut = false;  // printed from loop()
 
 // Brightness from Matter changes many times a second while a slider is dragged,
 // so remember it and write to flash only once things settle.
@@ -458,6 +460,10 @@ void setup() {
   Matter.setSoftwareVersion(FW_VERSION_NUM);
   Matter.setSoftwareVersionString(FW_VERSION);
 #endif
+  Matter.onEvent([](matterEvent_t ev, const chip::DeviceLayer::ChipDeviceEvent *) {
+    if (ev == MATTER_COMMISSIONING_COMPLETE) pairingDone = true;
+    if (ev == MATTER_FAIL_SAFE_TIMER_EXPIRED && !wasCommissioned) pairingTimedOut = true;
+  });
   Matter.begin();
 #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 13)
   matterStarted = Matter.isStackStarted();
@@ -504,15 +510,25 @@ void loop() {
 
   // If the light was removed from its last Matter controller (D command, BOOT
   // button, or deleted in a Home app), reboot so it comes back up ready to pair.
+  // wasCommissioned only becomes true once pairing has FULLY finished, so a
+  // half-finished attempt that times out doesn't trigger this.
   if (matterStarted) {
-    bool commissioned = Matter.isDeviceCommissioned();
-    if (wasCommissioned && !commissioned) {
+    if (pairingDone) {
+      pairingDone = false;
+      wasCommissioned = true;
+      Serial.println("Matter: paired successfully!");
+    }
+    if (pairingTimedOut) {
+      pairingTimedOut = false;
+      Serial.println("Matter: pairing didn't finish (controller never confirmed it). Still ready to pair - try again.");
+      Serial.println("  Usual cause: your controller can't reach the light over IPv6/mDNS. In Home Assistant check");
+      Serial.println("  Settings > System > Network has IPv6 enabled, and that the light and HA are on the same network.");
+    }
+    if (wasCommissioned && !Matter.isDeviceCommissioned()) {
       Serial.println("Matter pairing removed - rebooting into pairing mode");
       delay(500);
       ESP.restart();
     }
-    if (!wasCommissioned && commissioned) Serial.println("Matter: paired successfully!");
-    wasCommissioned = commissioned;
   }
 
   delay(5);
